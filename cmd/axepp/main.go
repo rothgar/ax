@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 
 	"github.com/agent-substrate/substrate/proto/ateapipb"
 	corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -51,7 +52,20 @@ var (
 )
 
 type authServer struct {
-	sc ateapipb.ControlClient
+	sc      ateapipb.ControlClient
+	mu      sync.RWMutex
+	forkMap map[string]string // dest_conv_id → src actor_id (the actor that holds forked events)
+}
+
+// resolveActorID returns the actor that should handle the given conversation ID.
+// For forked conversations, this returns the source actor that holds the forked events.
+func (s *authServer) resolveActorID(conversationID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if actorID, ok := s.forkMap[conversationID]; ok {
+		return actorID
+	}
+	return conversationID
 }
 
 func runSession(ctx context.Context, sc ateapipb.ControlClient, sessionID string) (*authv3.CheckResponse, error) {
@@ -138,25 +152,57 @@ func (s *authServer) Check(ctx context.Context, req *authv3.CheckRequest) (*auth
 	switch path {
 	case "/ax.ControllerService/Exec":
 		var execReq proto.ExecRequest
-		resp, err := route(ctx, s.sc, body, &execReq, path, func() string { return execReq.GetConversationId() })
+		resp, err := route(ctx, s.sc, body, &execReq, path, func() string {
+			return s.resolveActorID(execReq.GetConversationId())
+		})
 		if err != nil {
 			slog.ErrorContext(ctx, "EPP routing failed", slog.String("path", path), slog.Any("error", err))
 		}
 		return resp, err
 	case "/ax.ConversationService/DeleteConversation":
 		var delReq proto.DeleteConversationRequest
-		resp, err := route(ctx, s.sc, body, &delReq, path, func() string { return delReq.GetConversationId() })
+		resp, err := route(ctx, s.sc, body, &delReq, path, func() string {
+			return s.resolveActorID(delReq.GetConversationId())
+		})
 		if err != nil {
 			slog.ErrorContext(ctx, "EPP routing failed", slog.String("path", path), slog.Any("error", err))
 		}
 		return resp, err
 	case "/ax.ConversationService/ForkConversation":
+		// Route to SOURCE actor so it can read its own events and write the forked
+		// dest conversation into its own SQLite. The dest conversation will continue
+		// to be served by SOURCE's actor after the fork.
 		var forkReq proto.ForkConversationRequest
-		resp, err := route(ctx, s.sc, body, &forkReq, path, func() string { return forkReq.GetDestConversationId() })
-		if err != nil {
-			slog.ErrorContext(ctx, "EPP routing failed", slog.String("path", path), slog.Any("error", err))
+		if len(body) <= 5 {
+			return nil, fmt.Errorf("body too short for ForkConversation")
 		}
-		return resp, err
+		if err := protov2.Unmarshal(body[5:], &forkReq); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal ForkConversationRequest: %w", err)
+		}
+		srcID := forkReq.GetSrcConversationId()
+		destID := forkReq.GetDestConversationId()
+		if srcID == "" {
+			return nil, fmt.Errorf("src_conversation_id is required for ForkConversation")
+		}
+		if destID == "" {
+			return nil, fmt.Errorf("dest_conversation_id is required for ForkConversation")
+		}
+		// Resolve in case src is itself a forked conversation.
+		srcActorID := s.resolveActorID(srcID)
+		slog.InfoContext(ctx, "Fork: routing to source actor",
+			slog.String("src_conversation_id", srcID),
+			slog.String("dest_conversation_id", destID),
+			slog.String("src_actor_id", srcActorID))
+		resp, err := runSession(ctx, s.sc, srcActorID)
+		if err != nil {
+			slog.ErrorContext(ctx, "EPP fork routing failed", slog.Any("error", err))
+			return resp, err
+		}
+		// Map destID to srcActorID so future Exec/Delete with destID route here.
+		s.mu.Lock()
+		s.forkMap[destID] = srcActorID
+		s.mu.Unlock()
+		return resp, nil
 	}
 	return defaultResp, nil
 }
@@ -197,7 +243,7 @@ func main() {
 	}
 
 	s := grpc.NewServer()
-	as := &authServer{sc: sc}
+	as := &authServer{sc: sc, forkMap: make(map[string]string)}
 	authv3.RegisterAuthorizationServer(s, as)
 
 	log.Printf("ax Envoy Authorization Service (ext_authz) listening on %v", lis.Addr())
